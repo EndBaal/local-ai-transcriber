@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from unittest import TestCase
 
 from transcriber_app.gui import UiEventKind, UpdateController
+from transcriber_app.release_source import NoStableReleaseError
 
 
 class FakeUpdateService:
@@ -48,6 +49,17 @@ class UpdateControllerTests(TestCase):
         self.assertEqual(event.kind, UiEventKind.UPDATE_ERROR)
         self.assertIn("offline", event.payload)
         self.assertIn("RuntimeError", event.traceback_text)
+
+    def test_missing_release_is_informational_without_traceback(self) -> None:
+        controller = UpdateController(
+            service=FakeUpdateService(error=NoStableReleaseError("Noch kein Release"))
+        )
+        controller.check()
+        controller.events.get(timeout=2)
+        event = controller.events.get(timeout=2)
+        self.assertEqual(event.kind, UiEventKind.UPDATE_NO_RELEASE)
+        self.assertEqual(event.payload, "Noch kein Release")
+        self.assertIsNone(event.traceback_text)
 
     def test_prepare_reports_progress_and_ready_candidate(self) -> None:
         candidate = SimpleNamespace()

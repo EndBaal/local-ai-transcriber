@@ -24,6 +24,7 @@ from .config import (
 from .errors import TranscriberUserError, TranscriptionCancelled
 from .gpu import detect_gpu_status
 from .pipeline import TranscriptionOptions, transcribe_media
+from .release_source import NoStableReleaseError
 from .updater import UpdateCandidate, UpdateError, UpdateService, launch_activation_helper
 
 
@@ -37,6 +38,7 @@ class UiEventKind(str, Enum):
     UPDATE_CHECKING = "update_checking"
     UPDATE_AVAILABLE = "update_available"
     UPDATE_CURRENT = "update_current"
+    UPDATE_NO_RELEASE = "update_no_release"
     UPDATE_PREPARING = "update_preparing"
     UPDATE_READY = "update_ready"
     UPDATE_ERROR = "update_error"
@@ -207,6 +209,8 @@ class UpdateController:
             candidate = self.service.check()
             kind = UiEventKind.UPDATE_AVAILABLE if candidate else UiEventKind.UPDATE_CURRENT
             self.events.put(UiEvent(kind, candidate))
+        except NoStableReleaseError as exc:
+            self.events.put(UiEvent(UiEventKind.UPDATE_NO_RELEASE, str(exc)))
         except Exception as exc:
             trace = traceback.format_exc()
             print(trace, file=sys.stderr, end="")
@@ -474,6 +478,16 @@ class TranscriberGui(tk.Tk):
             self._log("Keine neuere stabile Version verfuegbar.")
             if self._manual_update_request:
                 messagebox.showinfo("Keine Updates", "Sie verwenden bereits die aktuelle Version.")
+            self._manual_update_request = False
+        elif event.kind is UiEventKind.UPDATE_NO_RELEASE:
+            self.update_button.configure(state="normal")
+            self.status.set("Noch kein stabiles Update veroeffentlicht.")
+            self._log(str(event.payload))
+            if self._manual_update_request:
+                messagebox.showinfo(
+                    "Noch kein Release",
+                    "Fuer diese Anwendung wurde noch kein stabiles Update veroeffentlicht.",
+                )
             self._manual_update_request = False
         elif event.kind is UiEventKind.UPDATE_AVAILABLE:
             self.update_button.configure(state="normal")
