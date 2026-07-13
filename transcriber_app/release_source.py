@@ -27,6 +27,16 @@ class ReleaseSourceError(RuntimeError):
     pass
 
 
+class HttpStatusError(ReleaseSourceError):
+    def __init__(self, status_code: int) -> None:
+        self.status_code = status_code
+        super().__init__(f"GitHub antwortete mit HTTP-Status {status_code}.")
+
+
+class NoStableReleaseError(ReleaseSourceError):
+    pass
+
+
 class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         parsed = urlparse(newurl)
@@ -76,11 +86,13 @@ class HttpsTransport:
         try:
             with self._opener.open(request, timeout=self.timeout) as response:
                 if response.status != 200:
-                    raise ReleaseSourceError(f"HTTP-Status {response.status}")
+                    raise HttpStatusError(response.status)
                 declared = response.headers.get("Content-Length")
                 if declared and int(declared) > maximum:
                     raise ReleaseSourceError("Die Serverantwort ist zu gross.")
                 body = response.read(maximum + 1)
+        except urllib.error.HTTPError as exc:
+            raise HttpStatusError(exc.code) from exc
         except (urllib.error.URLError, OSError, ValueError) as exc:
             raise ReleaseSourceError(f"GitHub konnte nicht erreicht werden: {exc}") from exc
         if len(body) > maximum:
@@ -101,7 +113,7 @@ class HttpsTransport:
         try:
             with self._opener.open(request, timeout=self.timeout) as response:
                 if response.status != 200:
-                    raise ReleaseSourceError(f"HTTP-Status {response.status}")
+                    raise HttpStatusError(response.status)
                 declared = response.headers.get("Content-Length")
                 if declared and int(declared) != expected_size:
                     raise ReleaseSourceError("Die gemeldete Downloadgroesse stimmt nicht.")
@@ -116,6 +128,8 @@ class HttpsTransport:
                         output.write(chunk)
                         if progress:
                             progress(received, expected_size)
+        except urllib.error.HTTPError as exc:
+            raise HttpStatusError(exc.code) from exc
         except (urllib.error.URLError, OSError, ValueError) as exc:
             raise ReleaseSourceError(f"Update-Download fehlgeschlagen: {exc}") from exc
         if received != expected_size:
@@ -139,7 +153,14 @@ class GitHubReleaseSource:
 
     def latest_stable(self) -> GitHubRelease:
         url = f"https://api.github.com/repos/{self.repository}/releases/latest"
-        raw = self.transport.get_bytes(url, maximum=MAX_API_BYTES, headers=self.headers)
+        try:
+            raw = self.transport.get_bytes(url, maximum=MAX_API_BYTES, headers=self.headers)
+        except HttpStatusError as exc:
+            if exc.status_code == 404:
+                raise NoStableReleaseError(
+                    "GitHub enthaelt noch kein veroeffentlichtes stabiles Release."
+                ) from exc
+            raise
         try:
             data = json.loads(raw.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:

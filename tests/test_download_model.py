@@ -101,7 +101,9 @@ class DownloadModelTests(TestCase):
             self.assertIn(DEFAULT_MODEL_REVISION, (target / "model_manifest.json").read_text(encoding="utf-8"))
             kwargs = snapshot.call_args.kwargs
             self.assertEqual(kwargs["revision"], DEFAULT_MODEL_REVISION)
-            self.assertEqual(Path(kwargs["local_dir"]), temp_dir / ".model.download")
+            self.assertEqual(
+                Path(kwargs["local_dir"]), (temp_dir / ".model.download").resolve()
+            )
 
     def test_main_rejects_download_that_fails_manifest_validation(self) -> None:
         with WorkspaceTempDir() as temp_dir:

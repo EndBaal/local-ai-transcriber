@@ -1,12 +1,19 @@
 from __future__ import annotations
 
 import json
+import urllib.error
 from pathlib import Path
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
 from tests.helpers import WorkspaceTempDir
-from transcriber_app.release_source import GitHubReleaseSource, HttpsTransport, ReleaseSourceError
+from transcriber_app.release_source import (
+    GitHubReleaseSource,
+    HttpStatusError,
+    HttpsTransport,
+    NoStableReleaseError,
+    ReleaseSourceError,
+)
 
 
 class FakeTransport:
@@ -104,6 +111,19 @@ class GitHubReleaseSourceTests(TestCase):
             with self.subTest(value=value), self.assertRaises(ReleaseSourceError):
                 GitHubReleaseSource(value)
 
+    def test_missing_latest_release_is_distinct_from_network_failure(self) -> None:
+        transport = Mock()
+        transport.get_bytes.side_effect = HttpStatusError(404)
+        source = GitHubReleaseSource("trusted/project", transport=transport)
+
+        with self.assertRaisesRegex(NoStableReleaseError, "noch kein"):
+            source.latest_stable()
+
+        transport.get_bytes.side_effect = HttpStatusError(503)
+        with self.assertRaises(HttpStatusError) as caught:
+            source.latest_stable()
+        self.assertEqual(caught.exception.status_code, 503)
+
 
 class HttpsTransportTests(TestCase):
     def test_get_bytes_enforces_body_and_declared_limits(self) -> None:
@@ -158,3 +178,14 @@ class HttpsTransportTests(TestCase):
         transport._opener.open.side_effect = OSError("offline")
         with self.assertRaisesRegex(ReleaseSourceError, "nicht erreicht"):
             transport.get_bytes("https://api.github.com/x", maximum=10, headers={})
+
+    def test_http_error_preserves_status_instead_of_reporting_network_outage(self) -> None:
+        transport = HttpsTransport()
+        transport._opener = Mock()
+        transport._opener.open.side_effect = urllib.error.HTTPError(
+            "https://api.github.com/x", 404, "Not Found", {}, None
+        )
+        with self.assertRaises(HttpStatusError) as caught:
+            transport.get_bytes("https://api.github.com/x", maximum=10, headers={})
+        self.assertEqual(caught.exception.status_code, 404)
+        self.assertNotIn("nicht erreicht", str(caught.exception))
