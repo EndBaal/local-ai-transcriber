@@ -1,0 +1,28 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  windows-unit-tests:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.12", "3.13"]
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+      - name: Install tested dependencies
+        run: python -m pip install -r requirements-dev.txt
+      - name: Run unit tests with branch coverage
+        run: python -m coverage run --branch -m unittest discover -s tests -v
+      - name: Enforce coverage target
+        run: python -m coverage report
+      - name: Import GUI without opening a window
+        run: python -m transcriber_app --self-test

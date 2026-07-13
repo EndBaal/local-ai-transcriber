@@ -1,0 +1,25 @@
+.venv/
+models/
+*.pyc
+__pycache__/
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+*.cover
+*.partial
+sample_media/
+smoke_output/
+transcriber_smoke_*/
+transcriber_media_*/
+unit_test_*/
+tmp*/
+write_probe/
+python_mkdir_probe/
+logs/
+release-assets/
+*.release-private-key.pem
+# The local release signing key is intentionally stored on this single-user PC.
+# Never remove this rule or add the private PEM to Git/GitHub.
+models/.*.download/
+models/.*.previous/

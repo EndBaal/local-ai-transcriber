@@ -1,0 +1,6 @@
+-c constraints-windows.txt
+faster-whisper
+huggingface-hub
+imageio-ffmpeg
+cryptography
+packaging

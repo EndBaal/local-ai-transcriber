@@ -1,0 +1,48 @@
+[build-system]
+requires = ["setuptools==82.0.1", "wheel==0.47.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "local-ai-transcriber"
+version = "0.3.0"
+description = "Local Windows audio and video transcription with faster-whisper"
+readme = "README.md"
+requires-python = ">=3.10,<3.14"
+dependencies = [
+  "faster-whisper==1.2.1",
+  "huggingface-hub==1.14.0",
+  "imageio-ffmpeg==0.6.0",
+  "cryptography==49.0.0",
+  "packaging==26.2",
+]
+
+[project.scripts]
+local-ai-transcriber = "transcriber_app.__main__:main"
+local-ai-transcriber-smoke = "transcriber_app.smoke_checks:main"
+
+[tool.setuptools.packages.find]
+include = ["transcriber_app*"]
+
+[tool.coverage.run]
+branch = true
+source = ["transcriber_app"]
+omit = [
+  "transcriber_app/__main__.py",
+  "transcriber_app/download_model.py",
+  "transcriber_app/env_report.py",
+  "transcriber_app/gui.py",
+  "transcriber_app/smoke_checks.py",
+  "transcriber_app/win_launcher.py",
+]
+
+[tool.coverage.report]
+fail_under = 80
+show_missing = true
+skip_covered = false
+exclude_also = [
+  "if __name__ == .__main__.:",
+  "if TYPE_CHECKING:",
+]
+
+[tool.coverage.paths]
+source = ["transcriber_app", "*/site-packages/transcriber_app"]
