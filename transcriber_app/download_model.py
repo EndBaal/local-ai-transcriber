@@ -3,13 +3,13 @@ from __future__ import annotations
 import argparse
 import inspect
 import json
-import os
 import shutil
-from contextlib import contextmanager
+from contextlib import AbstractContextManager
 from datetime import datetime, timezone
 from pathlib import Path
 
 from .config import DEFAULT_MODEL_DIR, DEFAULT_MODEL_ID, DEFAULT_MODEL_REVISION
+from .file_lock import LockBusyError, exclusive_file_lock
 from .model_manager import (
     MODEL_MANIFEST_FILENAME,
     build_model_file_inventory,
@@ -18,10 +18,6 @@ from .model_manager import (
 
 
 DOWNLOAD_REQUEST_FILENAME = ".download_request.json"
-
-
-class DownloadLockError(RuntimeError):
-    pass
 
 
 def _snapshot_kwargs(snapshot_download: object, **kwargs: object) -> dict[str, object]:
@@ -89,7 +85,7 @@ def _cached_snapshot_revision(model_dir: Path) -> str | None:
     metadata = model_dir / ".cache" / "huggingface" / "download" / "config.json.metadata"
     try:
         revision = metadata.read_text(encoding="utf-8").splitlines()[0].strip()
-    except (OSError, IndexError):
+    except (OSError, UnicodeError, IndexError):
         return None
     return revision or None
 
@@ -98,7 +94,7 @@ def _cached_model_sha256(model_dir: Path) -> str | None:
     metadata = model_dir / ".cache" / "huggingface" / "download" / "model.bin.metadata"
     try:
         digest = metadata.read_text(encoding="utf-8").splitlines()[1].strip().lower()
-    except (OSError, IndexError):
+    except (OSError, UnicodeError, IndexError):
         return None
     if len(digest) == 64 and all(character in "0123456789abcdef" for character in digest):
         return digest
@@ -112,7 +108,7 @@ def _prepare_staging_dir(staging_dir: Path, *, repo_id: str, revision: str) -> N
     if request_path.is_file():
         try:
             current = json.loads(request_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+        except (OSError, UnicodeError, json.JSONDecodeError):
             current = None
     if staging_dir.exists() and current != expected:
         shutil.rmtree(staging_dir)
@@ -124,24 +120,9 @@ def _prepare_staging_dir(staging_dir: Path, *, repo_id: str, revision: str) -> N
     )
 
 
-@contextmanager
-def _download_lock(model_dir: Path):
+def _download_lock(model_dir: Path) -> AbstractContextManager[None]:
     lock_path = model_dir.with_name(f".{model_dir.name}.download.lock")
-    try:
-        file_descriptor = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-    except FileExistsError as exc:
-        raise DownloadLockError(str(lock_path)) from exc
-    try:
-        os.write(
-            file_descriptor,
-            f"pid={os.getpid()}\nstarted={datetime.now(timezone.utc).isoformat()}\n".encode(
-                "utf-8"
-            ),
-        )
-        yield lock_path
-    finally:
-        os.close(file_descriptor)
-        lock_path.unlink(missing_ok=True)
+    return exclusive_file_lock(lock_path)
 
 
 def _model_is_verified(model_dir: Path, args: argparse.Namespace) -> bool:
@@ -163,6 +144,7 @@ def _run_locked_download(args: argparse.Namespace, model_dir: Path) -> int:
     # the marker without downloading several gigabytes again.
     if (
         model_dir.is_dir()
+        and not (model_dir / MODEL_MANIFEST_FILENAME).exists()
         and model_files_present(model_dir)
         and _cached_snapshot_revision(model_dir) == args.revision
     ):
@@ -276,7 +258,7 @@ def main() -> int:
         model_dir.parent.mkdir(parents=True, exist_ok=True)
         with _download_lock(model_dir):
             return _run_locked_download(args, model_dir)
-    except DownloadLockError as exc:
+    except LockBusyError as exc:
         print("Ein anderer Modell-Download laeuft bereits.")
         print(f"Sperrdatei: {exc}")
         return 6

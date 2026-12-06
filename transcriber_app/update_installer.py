@@ -9,18 +9,27 @@ import subprocess
 import sys
 import time
 import uuid
+from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
+from packaging.version import InvalidVersion, Version
+
+from . import __version__
+from .file_lock import LockBusyError, exclusive_file_lock
 from .config import APP_DATA_DIR, INSTALL_ROOT
 from .updater import (
+    ACTIVATION_ID_ENV,
     CURRENT_VERSION_FILE,
-    UPDATE_HEALTH_FILE,
     UPDATE_RESULT_FILE,
     UPDATE_STATE_FILE,
     VERSIONS_DIR,
-    _process_is_running,
+    UPDATE_DIR,
+    UpdateError,
+    _exclusive_update_lock,
+    _read_installed_sequence,
+    activation_health_file,
 )
 
 
@@ -40,32 +49,14 @@ def _atomic_json(path: Path, data: object) -> None:
 
 
 @contextmanager
-def _activation_lock():
+def _activation_lock() -> Iterator[None]:
     lock_path = APP_DATA_DIR / "update-activation.lock"
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    descriptor: int | None = None
-    for attempt in range(2):
-        try:
-            descriptor = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            break
-        except FileExistsError as exc:
-            try:
-                raw_pid = lock_path.read_text(encoding="ascii").splitlines()[0]
-                owner_pid = int(raw_pid.removeprefix("pid="))
-            except (OSError, ValueError, IndexError):
-                owner_pid = -1
-            if attempt == 0 and not _process_is_running(owner_pid):
-                lock_path.unlink(missing_ok=True)
-                continue
-            raise ActivationError("Eine andere Updateinstallation laeuft bereits.") from exc
-    if descriptor is None:
-        raise ActivationError("Die Updateinstallation konnte nicht gesperrt werden.")
     try:
-        os.write(descriptor, f"pid={os.getpid()}\n".encode("ascii"))
-        yield
-    finally:
-        os.close(descriptor)
-        lock_path.unlink(missing_ok=True)
+        with exclusive_file_lock(lock_path):
+            yield
+    except LockBusyError as exc:
+        raise ActivationError("Eine andere Updateinstallation laeuft bereits.") from exc
 
 
 def _wait_for_process(pid: int, timeout: float = 120.0) -> None:
@@ -130,13 +121,14 @@ def _restore_previous(previous: str | None, previous_state: bytes | None) -> Non
         UPDATE_STATE_FILE.unlink(missing_ok=True)
 
 
-def _start_candidate(candidate: Path) -> subprocess.Popen:
+def _start_candidate(candidate: Path, activation_id: uuid.UUID) -> subprocess.Popen:
     if os.name == "nt":
         python = candidate / ".venv" / "Scripts" / "pythonw.exe"
     else:
         python = candidate / ".venv" / "bin" / "python"
     environment = os.environ.copy()
     environment["TRANSCRIBER_INSTALL_ROOT"] = str(INSTALL_ROOT)
+    environment[ACTIVATION_ID_ENV] = str(activation_id)
     return subprocess.Popen(
         [str(python), "-m", "transcriber_app.win_launcher"],
         cwd=candidate,
@@ -146,17 +138,23 @@ def _start_candidate(candidate: Path) -> subprocess.Popen:
     )
 
 
-def _wait_for_health(process: subprocess.Popen, version: str, timeout: float = 60.0) -> bool:
+def _wait_for_health(
+    process: subprocess.Popen, version: str, health_file: Path, timeout: float = 60.0
+) -> bool:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         try:
-            health = json.loads(UPDATE_HEALTH_FILE.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+            health = json.loads(health_file.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError):
             health = None
-        if isinstance(health, dict) and health.get("version") == version:
-            return True
         if process.poll() is not None:
             return False
+        if isinstance(health, dict) and health.get("version") == version:
+            # Windows venvs can launch the real Python interpreter as a child.
+            if health.get("pid") == process.pid or (
+                os.name == "nt" and health.get("parent_pid") == process.pid
+            ):
+                return True
         time.sleep(0.2)
     return False
 
@@ -169,6 +167,22 @@ def _show_success(version: str) -> None:
         print(message)
 
 
+def _stop_candidate(process: subprocess.Popen) -> None:
+    if process.poll() is not None:
+        return
+    if os.name == "nt":
+        # pythonw.exe in a Windows venv can own a child running the actual GUI.
+        result = subprocess.run(
+            ["taskkill.exe", "/PID", str(process.pid), "/T", "/F"],
+            capture_output=True, timeout=15, creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        if result.returncode and process.poll() is None:
+            raise ActivationError("Der neue Anwendungsprozess konnte nicht beendet werden.")
+    else:
+        process.terminate()
+    process.wait(timeout=10)
+
+
 def _prune_old_versions(current: str, previous: str | None) -> None:
     keep = {current}
     if previous:
@@ -177,8 +191,13 @@ def _prune_old_versions(current: str, previous: str | None) -> None:
         children = list(VERSIONS_DIR.iterdir())
     except OSError:
         return
+    installed = Version(current)
     for child in children:
-        if child.is_dir() and child.name not in keep:
+        try:
+            older = Version(child.name) < installed
+        except InvalidVersion:
+            continue
+        if older and child.name not in keep and child.is_dir():
             shutil.rmtree(child, ignore_errors=True)
 
 
@@ -189,49 +208,81 @@ def activate(
     artifact_sha256: str,
     wait_pid: int,
 ) -> None:
-    previous = None
-    previous_state: bytes | None = None
-    if CURRENT_VERSION_FILE.is_file():
-        previous = CURRENT_VERSION_FILE.read_text(encoding="utf-8").strip()
-    try:
-        previous_state = UPDATE_STATE_FILE.read_bytes()
-    except FileNotFoundError:
-        pass
     _wait_for_process(wait_pid)
     with _activation_lock():
         try:
-            _validate_candidate(candidate, version, sequence, artifact_sha256)
-            UPDATE_HEALTH_FILE.unlink(missing_ok=True)
-            _atomic_text(CURRENT_VERSION_FILE, version + "\n")
-            process = _start_candidate(candidate)
-            if not _wait_for_health(process, version):
-                if process.poll() is None:
-                    process.terminate()
-                raise ActivationError("Die neue Version hat den Starttest nicht bestaetigt.")
-            _atomic_json(
-                UPDATE_STATE_FILE,
-                {
-                    "version": version,
-                    "release_sequence": sequence,
-                    "installed_at": datetime.now(timezone.utc).isoformat(),
-                },
-            )
-            _prune_old_versions(version, previous)
-            _show_success(version)
-        except Exception as exc:
-            _restore_previous(previous, previous_state)
-            _atomic_json(
-                UPDATE_RESULT_FILE,
-                {
-                    "status": "error",
-                    "version": version,
-                    "message": f"Das Update konnte nicht aktiviert werden: {exc}",
-                },
-            )
-            _restart_application()
-            raise
-        finally:
-            UPDATE_HEALTH_FILE.unlink(missing_ok=True)
+            # Preparation can replace a version directory. Exclude it until the
+            # pointer and installed sequence have both been committed.
+            with _exclusive_update_lock(APP_DATA_DIR / UPDATE_DIR.name):
+                _activate_locked(candidate, version, sequence, artifact_sha256)
+        except (UpdateError, OSError, ValueError) as exc:
+            _report_activation_failure(version, exc)
+            raise ActivationError(str(exc)) from exc
+    _show_success(version)
+
+
+def _activate_locked(candidate: Path, version: str, sequence: int, artifact_sha256: str) -> None:
+    try:
+        previous = CURRENT_VERSION_FILE.read_text(encoding="utf-8").strip()
+    except FileNotFoundError:
+        previous = None
+    try:
+        previous_state = UPDATE_STATE_FILE.read_bytes()
+    except FileNotFoundError:
+        previous_state = None
+
+    # Both reads happen under the same lock as preparation and activation.
+    installed_sequence = _read_installed_sequence(UPDATE_STATE_FILE)
+    if Version(version) <= Version(previous or __version__) or sequence <= installed_sequence:
+        raise ActivationError("Das vorbereitete Update wurde zwischenzeitlich ueberholt.")
+
+    activation_id = uuid.uuid4()
+    health_file = activation_health_file(activation_id)
+    process = None
+    try:
+        _validate_candidate(candidate, version, sequence, artifact_sha256)
+        _atomic_text(CURRENT_VERSION_FILE, version + "\n")
+        process = _start_candidate(candidate, activation_id)
+        if not _wait_for_health(process, version, health_file):
+            raise ActivationError("Die neue Version hat den Starttest nicht bestaetigt.")
+        _atomic_json(
+            UPDATE_STATE_FILE,
+            {
+                "version": version,
+                "release_sequence": sequence,
+                "installed_at": datetime.now(timezone.utc).isoformat(),
+            },
+        )
+    except Exception as exc:
+        stop_error = None
+        if process is not None:
+            try:
+                _stop_candidate(process)
+            except (OSError, subprocess.SubprocessError, ActivationError) as error:
+                stop_error = error
+        _restore_previous(previous, previous_state)
+        if stop_error is not None:
+            message = ActivationError(f"{exc} Die neue Anwendung bitte vor dem Neustart schliessen: {stop_error}")
+            _report_activation_failure(version, message, restart=False)
+            raise message from stop_error
+        _report_activation_failure(version, exc)
+        raise ActivationError(str(exc)) from exc
+    finally:
+        health_file.unlink(missing_ok=True)
+    _prune_old_versions(version, previous)
+
+
+def _report_activation_failure(version: str, exc: Exception, *, restart: bool = True) -> None:
+    _atomic_json(
+        UPDATE_RESULT_FILE,
+        {
+            "status": "error",
+            "version": version,
+            "message": f"Das Update konnte nicht aktiviert werden: {exc}",
+        },
+    )
+    if restart:
+        _restart_application()
 
 
 def _restart_application() -> None:

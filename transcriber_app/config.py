@@ -30,23 +30,21 @@ def _legacy_model_matches_revision(model_dir: Path, revision: str) -> bool:
         value = json.loads(manifest.read_text(encoding="utf-8"))
         if isinstance(value, dict) and value.get("revision") == revision:
             return True
-    except (OSError, json.JSONDecodeError):
+    except (OSError, UnicodeError, json.JSONDecodeError):
         pass
     metadata = model_dir / ".cache" / "huggingface" / "download" / "config.json.metadata"
     try:
         return metadata.read_text(encoding="utf-8").splitlines()[0].strip() == revision
-    except (OSError, IndexError):
+    except (OSError, UnicodeError, IndexError):
         return False
 
 
-DEFAULT_MODEL_DIR = Path(
-    os.environ.get(
-        "TRANSCRIBER_MODEL_DIR",
-        _legacy_model_dir
-        if _legacy_model_matches_revision(_legacy_model_dir, DEFAULT_MODEL_REVISION)
-        else _versioned_model_dir,
-    )
-)
+if "TRANSCRIBER_MODEL_DIR" in os.environ:
+    DEFAULT_MODEL_DIR = Path(os.environ["TRANSCRIBER_MODEL_DIR"])
+elif _legacy_model_matches_revision(_legacy_model_dir, DEFAULT_MODEL_REVISION):
+    DEFAULT_MODEL_DIR = _legacy_model_dir
+else:
+    DEFAULT_MODEL_DIR = _versioned_model_dir
 
 SUPPORTED_VIDEO_EXTENSIONS = {
     ".mp4",

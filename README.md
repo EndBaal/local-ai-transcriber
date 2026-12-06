@@ -1,6 +1,6 @@
 # Local AI Audio/Video Transcriber für Windows
 
-Die Anwendung transkribiert Audio- und Videodateien vollständig lokal mit `faster-whisper`. Audiodaten werden nicht an einen Speech-to-Text-Dienst übertragen; ein Internetzugang ist nur für Installation und erstmaligen Modell-Download nötig. Das Ergebnis ist eine UTF-8-codierte TXT-Datei mit Zeitstempeln, aber ohne Sprechertrennung.
+Die Anwendung transkribiert Audio- und Videodateien lokal mit `faster-whisper`. Nach Installation und Modelldownload funktioniert die Transkription offline. Bei bestehender Verbindung kann die App auf GitHub nach Programmupdates suchen. Das Ergebnis ist eine UTF-8-codierte TXT-Datei mit Zeitstempeln, aber ohne Sprechertrennung.
 
 ## Funktionsumfang
 
@@ -151,6 +151,8 @@ Die Datei wird als UTF-8 gespeichert. Vorhandene Transkripte werden nicht übers
 
 FFmpeg erzeugt standardmäßig jeweils höchstens 30 Minuten lange WAV-Stücke. Die Pipeline transkribiert ein Stück, schreibt das Ergebnis und löscht das Stück, bevor sie das nächste anfordert. Damit wird nicht zuerst die gesamte Aufnahme als WAV auf der Festplatte materialisiert. FFmpeg-Ausgaben werden ebenfalls nicht unbegrenzt im Arbeitsspeicher gesammelt.
 
+Wenn die Tonspur im Video später beginnt oder Lücken enthält, bleiben diese Zeitabstände beim Dekodieren erhalten. Die Zeitstempel im Transkript beziehen sich auf die Medienzeit. Den genauen Beginn und das Ende jeder Sprachpassage schätzt das Modell.
+
 Während einer Transkription steht `Abbrechen` zur Verfügung. Bei laufendem FFmpeg wird der Prozess kontrolliert beendet; während nativer Modellinitialisierung oder eines blockierenden Inferenzschritts greift der Abbruch, sobald die Bibliothek wieder an Python zurückgibt. Beim Schließen des Fensters fragt die Anwendung nach und bleibt mit einem Wartehinweis sichtbar, bis Rollback und Cleanup sicher abgeschlossen sind.
 
 Reservierte Ausgabedateien, `.partial`-Dateien, Audiostücke und private Arbeitsordner werden bei Erfolg, Fehler und Abbruch bereinigt. Ein fertiges Transkript wird erst durch einen abschließenden atomaren Commit sichtbar.
@@ -270,12 +272,22 @@ zurueckgesetzt und die vorige Version neu gestartet. Die vorige Version bleibt
 ausserdem erhalten und kann notfalls durch Zuruecksetzen von
 `%LOCALAPPDATA%\LocalAITranscriber\current-version.txt` reaktiviert werden.
 
+Der Aktivierungshelfer beendet vor dem automatischen Rückstart einen bereits
+gestarteten Kandidaten. Kann Windows dessen Beendigung nicht bestätigen, hält
+der Helfer den Fehler fest. Schließe in diesem Fall die neue Anwendung und
+starte den Transcriber erneut über die Basisinstallation.
+
+Die Windows-Startskripte im Basisordner werden bei einem In-App-Update nicht
+ersetzt. Bei einer älteren Basisinstallation kann der Diagnose-Start über
+`Start_Transcriber.bat` deshalb weiterhin die Basisversion öffnen. Für diese
+Installation verwendet `Start_Transcriber.vbs` den aktiven Versionszeiger.
+
 War die optionale NVIDIA-Laufzeit in der aktiven Umgebung vollstaendig
 installiert, baut die Updatevorbereitung auch die im neuen Release getesteten
 GPU-Pakete in die Kandidatenumgebung ein. Andernfalls bleibt der CPU-Fallback
 unveraendert erhalten.
 
-### Verbindliche Releasequelle aktivieren
+### Konfigurierte Releasequelle und Schlüsselrotation
 
 Das Repository verwendet keinen Demo-Vertrauensanker. Fuer diese lokale
 Einzelplatzinstallation wurde das reale Ed25519-Paar im Projektstamm erzeugt:
@@ -285,12 +297,14 @@ Einzelplatzinstallation wurde das reale Ed25519-Paar im Projektstamm erzeugt:
 - oeffentlicher Schluessel: `local-ai-transcriber.release-public-key.pem`;
 - eingebettete Key-ID: `local-2026-01`.
 
-Vor der ersten produktiven Veroeffentlichung muss nur noch das echte
-`owner/repository` zusammen mit dem vorhandenen Public Key eingebettet werden:
+Als Releasequelle ist `EndBaal/local-ai-transcriber` bereits zusammen mit dem
+öffentlichen Schlüssel in `transcriber_app/release_config.py` hinterlegt.
+Wer die Vertrauenskonfiguration für einen eigenen Build bewusst neu setzt,
+kann sie mit dem mitgelieferten Werkzeug erzeugen:
 
 ```powershell
 .\.venv\Scripts\python.exe .\scripts\configure_update_trust.py `
-  --repository owner/repository `
+  --repository EndBaal/local-ai-transcriber `
   --key-id local-2026-01 `
   --public-key .\local-ai-transcriber.release-public-key.pem
 ```
@@ -325,6 +339,11 @@ GitHub Releases mit dem Tag `v<Version>` hochgeladen:
 - `update-manifest.json`
 - `update-manifest.json.sig`
 
+Für das vorhandene Manifestformat ist 0.3.0 die älteste kompatible
+Updater-Version. Der Builder trägt sie standardmäßig ein. Erfordert ein
+Folgerelease einen neueren Updater, legt `--min-updater-version` die höhere
+Mindestversion fest.
+
 Danach wird das GitHub Release unveraenderlich geschaltet. Dateien eines bereits
 veroeffentlichten Releases werden nie ersetzt; Korrekturen erhalten eine neue
 Patchversion und eine hoehere Release-Sequenz. Automatisch von GitHub erzeugte
@@ -347,7 +366,9 @@ zurueckfallen kann.
 
 ## Datenschutz und Grenzen
 
-Die Kerntranskription läuft lokal. Nur Paketinstallation und Modell-Download greifen auf das Internet zu. Whisper large-v3 ist dennoch nicht fehlerfrei: Akzente, Musik, Hintergrundgeräusche, leise oder gleichzeitige Stimmen, Fachbegriffe und beschädigte Medien können die Erkennung verschlechtern.
+Audio und Transkript werden lokal verarbeitet. Bei der Einrichtung lädt das Setup Pakete und das Modell herunter. Die App fragt kurz nach dem Start und beim Klick auf „Nach Updates suchen“ Release-Metadaten bei GitHub ab und prüft das signierte Manifest. Dafür übermittelt sie keine Aufnahmen oder Transkripte. Erst nach Bestätigung lädt sie das Programmpaket und bei Bedarf weitere Abhängigkeiten oder Modelldaten. Bei fehlender Verbindung bleibt die lokale Transkription nutzbar.
+
+Akzente, Musik, Hintergrundgeräusche, leise oder gleichzeitige Stimmen, Fachbegriffe und beschädigte Medien können die Erkennungsqualität von Whisper large-v3 verschlechtern.
 
 Sprechertrennung ist bewusst nicht aktiviert. Eine robuste lokale Offline-Lösung ohne API-Key oder zugriffsbeschränktes Zusatzmodell ist für diese Windows-Anwendung derzeit nicht zuverlässig genug.
 

@@ -14,7 +14,7 @@ from typing import Callable
 
 from .config import APP_DATA_DIR
 from . import __version__
-from .updater import UPDATE_HEALTH_FILE, UPDATE_RESULT_FILE
+from .updater import ACTIVATION_ID_ENV, UPDATE_HEALTH_FILE, UPDATE_RESULT_FILE, activation_health_file
 
 APP_DATA_DIR_NAME = "LocalAITranscriber"
 LOG_FILE_NAME = "app_start.log"
@@ -65,17 +65,22 @@ def _consume_update_result() -> None:
 
 
 def _mark_update_healthy() -> None:
-    temporary = UPDATE_HEALTH_FILE.with_name(
-        UPDATE_HEALTH_FILE.name + f".{uuid.uuid4().hex}.tmp"
-    )
+    health_file = UPDATE_HEALTH_FILE  # Older activation helpers expect the shared marker.
+    activation_id = os.environ.pop(ACTIVATION_ID_ENV, None)
+    if activation_id is not None:
+        try:
+            health_file = activation_health_file(uuid.UUID(activation_id))
+        except ValueError:
+            return
+    temporary = health_file.with_name(health_file.name + f".{uuid.uuid4().hex}.tmp")
     try:
         temporary.parent.mkdir(parents=True, exist_ok=True)
         temporary.write_text(
-            json.dumps({"version": __version__, "pid": os.getpid()}) + "\n",
+            json.dumps({"version": __version__, "pid": os.getpid(), "parent_pid": os.getppid()}) + "\n",
             encoding="utf-8",
             newline="\n",
         )
-        os.replace(temporary, UPDATE_HEALTH_FILE)
+        os.replace(temporary, health_file)
     except OSError:
         temporary.unlink(missing_ok=True)
 

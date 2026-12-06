@@ -7,7 +7,7 @@ import uuid
 from dataclasses import dataclass
 from itertools import chain
 from pathlib import Path
-from typing import Callable
+from typing import Callable, NoReturn
 
 from .config import (
     DEFAULT_CHUNK_SECONDS,
@@ -20,7 +20,7 @@ from .config import (
 from .errors import TranscriberUserError, TranscriptionCancelled
 from .ffmpeg_tools import AudioChunk, CancellationEvent, iter_audio_chunks
 from .formatting import build_unique_output_path, format_timestamp
-from .model_manager import is_cuda_runtime_error, load_asr_model, require_local_model
+from .model_manager import is_cuda_runtime_error, load_asr_model
 
 
 ProgressCallback = Callable[[str], None]
@@ -177,7 +177,7 @@ def _transcribe_chunk_to_rows(
     return rows, info
 
 
-def _raise_transcription_error(exc: BaseException, *, device: str) -> None:
+def _raise_transcription_error(exc: BaseException, *, device: str) -> NoReturn:
     details = str(exc)
     if isinstance(exc, MemoryError):
         where = "GPU- oder Arbeitsspeicher" if device == "cuda" else "Arbeitsspeicher"
@@ -229,34 +229,28 @@ def _transcribe_with_cpu_fallback(
             "und versucht dieses Audiostueck erneut."
         )
         progress(f"GPU-Details: {exc}")
-        # Drop the heavyweight model even though the small LoadedAsrModel wrapper
-        # is still referenced by the caller until this helper returns.
-        gpu_model = loaded.model
-        loaded.model = None
-        del gpu_model
-        gc.collect()
-        _raise_if_cancelled(cancel_event)
-        cpu_loaded = load_asr_model(
-            model_dir=DEFAULT_MODEL_DIR,
-            progress=progress,
-            prefer_gpu=False,
-        )
-        _raise_if_cancelled(cancel_event)
-        try:
-            rows, info = _transcribe_chunk_to_rows(
-                cpu_loaded.model,
-                chunk,
-                profile=profile,
-                language_code=language_code,
-                cancel_event=cancel_event,
-            )
-            return rows, info, cpu_loaded, True
-        except (MemoryError, RuntimeError, OSError) as cpu_exc:
-            _raise_transcription_error(cpu_exc, device=cpu_loaded.device)
     except MemoryError as exc:
         _raise_transcription_error(exc, device=loaded.device)
 
-    raise AssertionError("Unerreichbarer Transkriptionspfad")
+    # The exception traceback retains the GPU model until its handler exits.
+    loaded.model = None
+    gc.collect()
+    _raise_if_cancelled(cancel_event)
+    cpu_loaded = load_asr_model(
+        model_dir=DEFAULT_MODEL_DIR, progress=progress, prefer_gpu=False
+    )
+    _raise_if_cancelled(cancel_event)
+    try:
+        rows, info = _transcribe_chunk_to_rows(
+            cpu_loaded.model,
+            chunk,
+            profile=profile,
+            language_code=language_code,
+            cancel_event=cancel_event,
+        )
+        return rows, info, cpu_loaded, True
+    except (MemoryError, RuntimeError, OSError) as exc:
+        _raise_transcription_error(exc, device=cpu_loaded.device)
 
 
 def _remove_owned_chunk(chunk: AudioChunk, work_dir: Path) -> None:
@@ -296,7 +290,6 @@ def transcribe_media(
     except (TypeError, ValueError) as exc:
         raise TranscriberUserError("Der Ausgabeordner ist ungueltig.", details=str(exc)) from exc
     _check_output_dir(output_dir)
-    require_local_model(DEFAULT_MODEL_DIR)
 
     progress("Sprecherabschnitte sind offline ohne API-Key nicht zuverlaessig aktiviert.")
     progress("Ausgabeformat: Zeitstempel plus Text ohne Sprecher.")

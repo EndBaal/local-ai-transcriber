@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import hashlib
 import importlib.metadata
-import ctypes
 import json
 import os
 import shutil
@@ -10,6 +9,7 @@ import subprocess
 import sys
 import uuid
 import zipfile
+from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -19,6 +19,7 @@ from typing import Callable, Mapping
 from packaging.version import Version
 
 from . import __version__
+from .file_lock import LockBusyError, exclusive_file_lock
 from .config import APP_DATA_DIR, PROJECT_ROOT
 from .release_config import GITHUB_REPOSITORY, TRUSTED_UPDATE_KEYS
 from .release_source import GitHubRelease, GitHubReleaseSource, ReleaseAsset, ReleaseSourceError
@@ -38,6 +39,7 @@ VERSIONS_DIR = APP_DATA_DIR / "versions"
 UPDATE_STATE_FILE = APP_DATA_DIR / "update-state.json"
 UPDATE_RESULT_FILE = APP_DATA_DIR / "update-result.json"
 UPDATE_HEALTH_FILE = APP_DATA_DIR / "update-health.json"
+ACTIVATION_ID_ENV = "TRANSCRIBER_ACTIVATION_ID"
 CURRENT_VERSION_FILE = APP_DATA_DIR / "current-version.txt"
 MAX_ARCHIVE_FILES = 2000
 MAX_EXTRACTED_BYTES = 1024 * 1024 * 1024
@@ -53,6 +55,10 @@ class UpdateError(RuntimeError):
     pass
 
 
+def activation_health_file(activation_id: uuid.UUID) -> Path:
+    return UPDATE_HEALTH_FILE.with_suffix(f".{activation_id.hex}.json")
+
+
 @dataclass(frozen=True)
 class UpdateCandidate:
     manifest: UpdateManifest
@@ -63,10 +69,14 @@ class UpdateCandidate:
 def _read_installed_sequence(path: Path = UPDATE_STATE_FILE) -> int:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-        sequence = data.get("release_sequence", 0)
-        return sequence if isinstance(sequence, int) and not isinstance(sequence, bool) and sequence >= 0 else 0
-    except (OSError, json.JSONDecodeError, AttributeError):
+    except FileNotFoundError:
         return 0
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise UpdateError("Der lokale Updatezustand kann nicht gelesen werden.") from exc
+    sequence = data.get("release_sequence") if isinstance(data, dict) else None
+    if type(sequence) is not int or sequence < 0:
+        raise UpdateError("Im lokalen Updatezustand fehlt eine gueltige Release-Sequenz.")
+    return sequence
 
 
 class UpdateService:
@@ -122,6 +132,16 @@ class UpdateService:
         progress: Callable[[str], None] | None = None,
     ) -> Path:
         with _exclusive_update_lock(self.update_dir):
+            data_dir = self.versions_dir.parent
+            try:
+                active = (data_dir / CURRENT_VERSION_FILE.name).read_text(encoding="utf-8").strip()
+            except FileNotFoundError:
+                active = self.current_version
+            installed_sequence = _read_installed_sequence(data_dir / UPDATE_STATE_FILE.name)
+            if candidate.manifest.version <= Version(active or self.current_version) or (
+                candidate.manifest.release_sequence <= installed_sequence
+            ):
+                raise UpdateError("Das vorbereitete Update wurde zwischenzeitlich ueberholt.")
             return self._prepare_locked(candidate, progress=progress)
 
     def _prepare_locked(
@@ -186,51 +206,14 @@ class UpdateService:
 
 
 @contextmanager
-def _exclusive_update_lock(update_dir: Path):
-    update_dir.mkdir(parents=True, exist_ok=True)
+def _exclusive_update_lock(update_dir: Path) -> Iterator[None]:
     lock_path = update_dir / "prepare.lock"
-    descriptor: int | None = None
-    for attempt in range(2):
-        try:
-            descriptor = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            break
-        except FileExistsError as exc:
-            try:
-                raw_pid = lock_path.read_text(encoding="ascii").splitlines()[0]
-                owner_pid = int(raw_pid.removeprefix("pid="))
-            except (OSError, ValueError, IndexError):
-                owner_pid = -1
-            if attempt == 0 and not _process_is_running(owner_pid):
-                try:
-                    lock_path.unlink()
-                except FileNotFoundError:
-                    pass
-                continue
-            raise UpdateError("Eine andere Updatevorbereitung laeuft bereits.") from exc
-    if descriptor is None:
-        raise UpdateError("Die Updatevorbereitung konnte nicht gesperrt werden.")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
     try:
-        os.write(descriptor, f"pid={os.getpid()}\n".encode("ascii"))
-        yield
-    finally:
-        os.close(descriptor)
-        lock_path.unlink(missing_ok=True)
-
-
-def _process_is_running(pid: int) -> bool:
-    if pid <= 0:
-        return False
-    if os.name == "nt":
-        handle = ctypes.windll.kernel32.OpenProcess(0x00100000, False, pid)
-        if not handle:
-            return False
-        ctypes.windll.kernel32.CloseHandle(handle)
-        return True
-    try:
-        os.kill(pid, 0)
-    except OSError:
-        return False
-    return True
+        with exclusive_file_lock(lock_path):
+            yield
+    except LockBusyError as exc:
+        raise UpdateError("Eine andere Updatevorbereitung laeuft bereits.") from exc
 
 
 def _sha256_file(path: Path) -> str:

@@ -1,13 +1,12 @@
 @echo off
-setlocal
+setlocal DisableDelayedExpansion
 cd /d "%~dp0"
 set "TRANSCRIBER_INSTALL_ROOT=%~dp0"
 set "APP_VERSION_ROOT=%~dp0"
 if defined TRANSCRIBER_DATA_DIR (set "APP_DATA_ROOT=%TRANSCRIBER_DATA_DIR%") else (set "APP_DATA_ROOT=%LOCALAPPDATA%\LocalAITranscriber")
-if exist "%APP_DATA_ROOT%\current-version.txt" (
-    set /p APP_VERSION=<"%APP_DATA_ROOT%\current-version.txt"
-    if defined APP_VERSION set "APP_VERSION_ROOT=%APP_DATA_ROOT%\versions\%APP_VERSION%"
-)
+set "APP_VERSION="
+if exist "%APP_DATA_ROOT%\current-version.txt" set /p APP_VERSION=<"%APP_DATA_ROOT%\current-version.txt"
+if defined APP_VERSION set "APP_VERSION_ROOT=%APP_DATA_ROOT%\versions\%APP_VERSION%"
 if not exist "%APP_VERSION_ROOT%\.venv\Scripts\python.exe" set "APP_VERSION_ROOT=%~dp0"
 
 if not exist "%APP_VERSION_ROOT%\.venv\Scripts\python.exe" (

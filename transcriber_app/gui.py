@@ -246,6 +246,8 @@ class TranscriberGui(tk.Tk):
         self._controller = controller or TranscriptionController()
         self._update_controller = update_controller or UpdateController()
         self._manual_update_request = False
+        self._transcribing = False
+        self._update_phase: UiEventKind | None = None
         self._closing = False
         self._close_deadline = 0.0
 
@@ -374,10 +376,10 @@ class TranscriberGui(tk.Tk):
     def _start_transcription(self) -> None:
         if self._controller.is_busy:
             return
-        if self._update_controller.is_busy:
+        if self._update_phase is UiEventKind.UPDATE_PREPARING:
             messagebox.showinfo(
                 "Update wird vorbereitet",
-                "Bitte warten Sie, bis die laufende Updatepruefung oder -vorbereitung abgeschlossen ist.",
+                "Bitte warten Sie, bis die Updatevorbereitung abgeschlossen ist.",
             )
             return
         video = self.video_path.get().strip()
@@ -396,7 +398,8 @@ class TranscriberGui(tk.Tk):
         if not self._controller.start(Path(video), options):
             return
 
-        self.start_button.configure(state="disabled")
+        self._transcribing = True
+        self._sync_actions()
         self.cancel_button.configure(state="normal")
         self.progress.start(12)
         self.status.set("Transkription laeuft...")
@@ -409,12 +412,15 @@ class TranscriberGui(tk.Tk):
             self._log("Abbruch angefordert. Der aktuelle Verarbeitungsschritt wird beendet.")
 
     def _check_updates_automatically(self) -> None:
-        self._manual_update_request = False
-        self._update_controller.check()
+        if self._update_controller.check():
+            self._manual_update_request = False
+            self._set_update_phase(UiEventKind.UPDATE_CHECKING)
 
     def _check_updates_manually(self) -> None:
         self._manual_update_request = True
-        if not self._update_controller.check():
+        if self._update_controller.check():
+            self._set_update_phase(UiEventKind.UPDATE_CHECKING)
+        else:
             self._log("Eine Updatepruefung laeuft bereits.")
 
     def _drain_queue(self) -> None:
@@ -470,18 +476,20 @@ class TranscriberGui(tk.Tk):
             self._set_idle("Abgebrochen.")
             self._log(str(event.payload))
         elif event.kind is UiEventKind.UPDATE_CHECKING:
-            self.update_button.configure(state="disabled")
+            self._set_update_phase(UiEventKind.UPDATE_CHECKING)
             self._log(str(event.payload))
         elif event.kind is UiEventKind.UPDATE_CURRENT:
-            self.update_button.configure(state="normal")
-            self.status.set("Die Anwendung ist aktuell.")
+            self._set_update_phase(None)
+            if not self._transcribing:
+                self.status.set("Die Anwendung ist aktuell.")
             self._log("Keine neuere stabile Version verfuegbar.")
             if self._manual_update_request:
                 messagebox.showinfo("Keine Updates", "Sie verwenden bereits die aktuelle Version.")
             self._manual_update_request = False
         elif event.kind is UiEventKind.UPDATE_NO_RELEASE:
-            self.update_button.configure(state="normal")
-            self.status.set("Noch kein stabiles Update veroeffentlicht.")
+            self._set_update_phase(None)
+            if not self._transcribing:
+                self.status.set("Noch kein stabiles Update veroeffentlicht.")
             self._log(str(event.payload))
             if self._manual_update_request:
                 messagebox.showinfo(
@@ -490,7 +498,7 @@ class TranscriberGui(tk.Tk):
                 )
             self._manual_update_request = False
         elif event.kind is UiEventKind.UPDATE_AVAILABLE:
-            self.update_button.configure(state="normal")
+            self._set_update_phase(None)
             candidate = event.payload
             if not isinstance(candidate, UpdateCandidate):
                 raise TypeError("Ungueltiger Updatekandidat")
@@ -510,24 +518,24 @@ class TranscriberGui(tk.Tk):
                 )
                 if confirmed:
                     self._manual_update_request = True
-                    self.update_button.configure(state="disabled")
-                    self.start_button.configure(state="disabled")
-                    self._update_controller.prepare(candidate)
+                    if self._update_controller.prepare(candidate):
+                        self._set_update_phase(UiEventKind.UPDATE_PREPARING)
+                    else:
+                        self._update_failed("Die Updatevorbereitung konnte nicht gestartet werden.")
                 else:
                     self._log("Update wurde nicht installiert.")
                     self._manual_update_request = False
             if self._controller.is_busy:
                 self._manual_update_request = False
         elif event.kind is UiEventKind.UPDATE_PREPARING:
-            self.update_button.configure(state="disabled")
-            self.start_button.configure(state="disabled")
+            self._set_update_phase(UiEventKind.UPDATE_PREPARING)
             self.progress.start(12)
             self.status.set(str(event.payload))
         elif event.kind is UiEventKind.UPDATE_READY:
             self.progress.stop()
             candidate, path = event.payload
             if self._controller.is_busy:
-                self.update_button.configure(state="normal")
+                self._set_update_phase(None)
                 self.status.set("Update wartet; Transkription laeuft.")
                 messagebox.showerror(
                     "Update zurueckgestellt",
@@ -541,26 +549,40 @@ class TranscriberGui(tk.Tk):
                 "Das Update wurde vollstaendig geprueft. Die Anwendung wird nun geschlossen, "
                 "aktualisiert und automatisch neu gestartet.",
             )
-            launch_activation_helper(path, candidate.manifest)
-            self.destroy()
+            try:
+                launch_activation_helper(path, candidate.manifest)
+            except OSError as exc:
+                self._update_failed(f"Der Updatehelfer konnte nicht gestartet werden: {exc}")
+            else:
+                self.destroy()
         elif event.kind is UiEventKind.UPDATE_ERROR:
-            self.progress.stop()
-            self.update_button.configure(state="normal")
-            if not self._controller.is_busy:
-                self.start_button.configure(state="normal")
-            self.status.set("Updatepruefung fehlgeschlagen; die Anwendung bleibt nutzbar.")
-            self._log(f"Update: {event.payload}")
             if event.traceback_text:
                 self._log(event.traceback_text)
-            if self._manual_update_request:
-                messagebox.showerror("Update nicht moeglich", str(event.payload))
-            self._manual_update_request = False
+            self._update_failed(str(event.payload))
+
+    def _update_failed(self, message: str) -> None:
+        self._set_update_phase(None)
+        if not self._transcribing:
+            self.progress.stop()
+            self.status.set("Update fehlgeschlagen. Die Anwendung bleibt nutzbar.")
+        self._log(f"Update: {message}")
+        if self._manual_update_request:
+            messagebox.showerror("Update nicht moeglich", message)
+        self._manual_update_request = False
+
+    def _set_update_phase(self, phase: UiEventKind | None) -> None:
+        self._update_phase = phase
+        self._sync_actions()
+
+    def _sync_actions(self) -> None:
+        preparing = self._update_phase is UiEventKind.UPDATE_PREPARING
+        self.start_button.configure(state="disabled" if self._transcribing or preparing else "normal")
+        self.update_button.configure(state="normal" if self._update_phase is None else "disabled")
 
     def _set_idle(self, status: str) -> None:
         self.progress.stop()
-        self.start_button.configure(
-            state="disabled" if self._update_controller.is_busy else "normal"
-        )
+        self._transcribing = False
+        self._sync_actions()
         self.cancel_button.configure(state="disabled")
         self.status.set(status)
 

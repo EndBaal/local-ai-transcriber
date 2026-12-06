@@ -196,6 +196,10 @@ def _chunk_command(
         "-vn",
         "-t",
         str(chunk_seconds),
+        # Input seeking rebases timestamps to this window. Preserve that clock
+        # in timestamp-less PCM by padding late starts and packet gaps.
+        "-af",
+        "aresample=16000:async=1:first_pts=0:min_hard_comp=0.001",
         "-ac",
         "1",
         "-ar",

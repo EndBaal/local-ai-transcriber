@@ -69,7 +69,10 @@ def main() -> int:
     parser.add_argument("--release-notes", required=True, type=Path)
     parser.add_argument("--output", type=Path, default=PROJECT_ROOT / "release-assets")
     parser.add_argument("--expires-days", type=int, default=90)
-    parser.add_argument("--min-updater-version", default=__version__)
+    parser.add_argument(
+        "--min-updater-version", default="0.3.0",
+        help="Oldest compatible updater (manifest schema 1 was introduced in 0.3.0).",
+    )
     args = parser.parse_args()
     if args.sequence <= 0 or not 1 <= args.expires_days <= 90:
         parser.error("Sequenz muss positiv, Ablaufzeit zwischen 1 und 90 Tagen sein.")
