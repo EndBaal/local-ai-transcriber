@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import os
 import subprocess
 import sys
 import zipfile
@@ -153,7 +154,8 @@ class UpdateServiceTests(TestCase):
             self.assertEqual(result, root / "versions" / "0.4.0")
             self.assertTrue((result / ".prepared-update.json").is_file())
             self.assertIn("Updatepaket wird heruntergeladen...", messages)
-            self.assertFalse((root / "updates" / "prepare.lock").exists())
+            if os.name == "nt":
+                self.assertFalse((root / "updates" / "prepare.lock").exists())
 
     def test_prepare_rejects_hash_mismatch_and_cleans_staging(self) -> None:
         with WorkspaceTempDir("bad_hash") as root:
@@ -193,6 +195,25 @@ class UpdateServiceTests(TestCase):
                 manifest.artifact.sha256,
             )
 
+    def test_delayed_preparation_preserves_the_active_installation(self) -> None:
+        with WorkspaceTempDir("active version") as root:
+            archive = make_archive(root)
+            _, manifest = make_manifest(archive)
+            asset = ReleaseAsset(archive.name, "https://github.com/x/y", archive.stat().st_size)
+            release = GitHubRelease("v0.4.0", {archive.name: asset})
+            candidate = UpdateCandidate(manifest, release, asset)
+            source = FakeSource(release)
+            service = UpdateService(source=source, update_dir=root / "updates", versions_dir=root / "versions")
+            active = root / "versions" / "0.4.0"
+            active.mkdir(parents=True)
+            marker = active / "in-use.txt"
+            marker.write_text("active", encoding="utf-8")
+            (root / "current-version.txt").write_text("0.4.0", encoding="utf-8")
+            with self.assertRaisesRegex(UpdateError, "ueberholt"):
+                service.prepare(candidate)
+            source.transport.download.assert_not_called()
+            self.assertEqual(marker.read_text(encoding="utf-8"), "active")
+
     def test_exclusive_lock_rejects_parallel_preparation(self) -> None:
         with WorkspaceTempDir("lock") as root:
             with _exclusive_update_lock(root):
@@ -203,10 +224,10 @@ class UpdateServiceTests(TestCase):
     def test_stale_prepare_lock_is_recovered(self) -> None:
         with WorkspaceTempDir("stale_prepare") as root:
             (root / "prepare.lock").write_text("pid=999999999\n", encoding="ascii")
-            with patch("transcriber_app.updater._process_is_running", return_value=False):
-                with _exclusive_update_lock(root):
-                    self.assertTrue((root / "prepare.lock").exists())
-            self.assertFalse((root / "prepare.lock").exists())
+            with _exclusive_update_lock(root):
+                self.assertTrue((root / "prepare.lock").exists())
+            with _exclusive_update_lock(root):
+                self.assertTrue((root / "prepare.lock").exists())
 
     def test_candidate_environment_runs_venv_install_download_and_checks(self) -> None:
         with WorkspaceTempDir("environment") as root:

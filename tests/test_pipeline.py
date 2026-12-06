@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import threading
+import weakref
 from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
@@ -48,7 +49,6 @@ def media_file(temp_dir, name="idee.mp3"):
 
 def patched_dependencies(chunks, model):
     return (
-        patch("transcriber_app.pipeline.require_local_model"),
         patch("transcriber_app.pipeline.iter_audio_chunks", return_value=iter(chunks)),
         patch("transcriber_app.pipeline.load_asr_model", return_value=model),
     )
@@ -86,24 +86,37 @@ class PipelineValidationTests(TestCase):
             media_path = media_file(temp_dir)
             for options in invalid_options:
                 with self.subTest(options=options), patch(
-                    "transcriber_app.pipeline.require_local_model"
-                ) as require_mock:
+                    "transcriber_app.pipeline.iter_audio_chunks"
+                ) as chunks_mock:
                     with self.assertRaises(TranscriberUserError):
                         transcribe_media(media_path, options, progress=lambda _: None)
-                    require_mock.assert_not_called()
+                    chunks_mock.assert_not_called()
 
 
 class PipelineTranscriptionTests(TestCase):
+    def test_normal_run_validates_the_model_once_before_loading(self) -> None:
+        with WorkspaceTempDir() as root:
+            media = media_file(root)
+            with (
+                patch("transcriber_app.pipeline.iter_audio_chunks", return_value=[AudioChunk(media, 0, 1)]),
+                patch("transcriber_app.model_manager._invalid_model_files", return_value=[]) as validate,
+                patch("transcriber_app.pipeline.DEFAULT_MODEL_DIR", root),
+                patch("transcriber_app.model_manager._import_whisper_model",
+                      return_value=lambda *args, **kwargs: FakeModel()),
+            ):
+                transcribe_media(media, TranscriptionOptions(prefer_gpu=False), progress=lambda _: None)
+            validate.assert_called_once_with(root)
+
     def test_writes_utf8_timestamped_transcript_and_passes_profile_options(self) -> None:
         with WorkspaceTempDir() as temp_dir:
             media_path = media_file(temp_dir, "tagebuch.mp3")
             chunk = AudioChunk(temp_dir / "chunk.wav", 10.0, 2.0)
             model = FakeModel(rows=[(0.0, 1.5, " Idee mit Umlauten. ")])
             messages: list[str] = []
-            require_patch, chunks_patch, load_patch = patched_dependencies(
+            chunks_patch, load_patch = patched_dependencies(
                 [chunk], loaded_model(model)
             )
-            with require_patch, chunks_patch, load_patch:
+            with chunks_patch, load_patch:
                 result = transcribe_media(
                     media_path,
                     TranscriptionOptions(
@@ -132,10 +145,10 @@ class PipelineTranscriptionTests(TestCase):
         with WorkspaceTempDir() as temp_dir:
             media_path = media_file(temp_dir)
             model = loaded_model(FakeModel(rows=[]))
-            require_patch, chunks_patch, load_patch = patched_dependencies(
+            chunks_patch, load_patch = patched_dependencies(
                 [AudioChunk(temp_dir / "chunk.wav", 0, 1)], model
             )
-            with require_patch, chunks_patch, load_patch:
+            with chunks_patch, load_patch:
                 result = transcribe_media(
                     media_path,
                     TranscriptionOptions(output_dir=temp_dir),
@@ -149,10 +162,10 @@ class PipelineTranscriptionTests(TestCase):
             media_path = media_file(temp_dir, "tagebuch.mp3")
             existing = temp_dir / "tagebuch_transcript.txt"
             existing.write_text("bestehend", encoding="utf-8")
-            require_patch, chunks_patch, load_patch = patched_dependencies(
+            chunks_patch, load_patch = patched_dependencies(
                 [AudioChunk(temp_dir / "chunk.wav", 0, 1)], loaded_model(FakeModel())
             )
-            with require_patch, chunks_patch, load_patch:
+            with chunks_patch, load_patch:
                 result = transcribe_media(
                     media_path,
                     TranscriptionOptions(output_dir=temp_dir),
@@ -167,11 +180,10 @@ class PipelineTranscriptionTests(TestCase):
             raced = temp_dir / "raced.txt"
             raced.write_text("anderer Prozess", encoding="utf-8")
             free = temp_dir / "free.txt"
-            require_patch, chunks_patch, load_patch = patched_dependencies(
+            chunks_patch, load_patch = patched_dependencies(
                 [AudioChunk(temp_dir / "chunk.wav", 0, 1)], loaded_model(FakeModel())
             )
             with (
-                require_patch,
                 chunks_patch,
                 load_patch,
                 patch(
@@ -206,7 +218,6 @@ class PipelineTranscriptionTests(TestCase):
                     return loaded_model(FakeModel(rows=[(0, 2, "CPU erfolgreich")]))
 
                 with (
-                    patch("transcriber_app.pipeline.require_local_model"),
                     patch(
                         "transcriber_app.pipeline.iter_audio_chunks",
                         return_value=iter([AudioChunk(temp_dir / "chunk.wav", 0, 1)]),
@@ -225,6 +236,35 @@ class PipelineTranscriptionTests(TestCase):
                 self.assertEqual(result.device, "cuda -> cpu")
                 self.assertEqual(result.compute_type, "int8")
 
+    def test_late_cuda_failure_releases_model_before_cpu_retry(self) -> None:
+        class LateFailure:
+            def transcribe(self, *args, **kwargs):
+                def segments():
+                    yield SimpleNamespace(start=0, end=1, text="GPU-Teilergebnis")
+                    raise RuntimeError("CUDA runtime failed")
+                return segments(), SimpleNamespace(language="de")
+
+        with WorkspaceTempDir() as root:
+            media = media_file(root)
+            gpu_ref = None
+
+            def load(**kwargs):
+                nonlocal gpu_ref
+                if kwargs["prefer_gpu"]:
+                    model = LateFailure()
+                    gpu_ref = weakref.ref(model)
+                    return loaded_model(model, device="cuda")
+                self.assertIsNone(gpu_ref())
+                return loaded_model(FakeModel(rows=[(0, 1, "CPU-Ergebnis")]))
+
+            with (
+                patch("transcriber_app.pipeline.iter_audio_chunks", return_value=[AudioChunk(media, 0, 1)]),
+                patch("transcriber_app.pipeline.load_asr_model", side_effect=load),
+            ):
+                result = transcribe_media(media, TranscriptionOptions(), progress=lambda _: None)
+            self.assertEqual(result.output_path.read_text(encoding="utf-8"),
+                             "[00:00:00 - 00:00:01] CPU-Ergebnis\n")
+
     def test_cpu_retry_memory_error_is_mapped_and_all_artifacts_are_rolled_back(self) -> None:
         with WorkspaceTempDir() as temp_dir:
             media_path = media_file(temp_dir)
@@ -236,7 +276,6 @@ class PipelineTranscriptionTests(TestCase):
                 loaded_model(FakeModel(error=MemoryError("RAM voll"))),
             ]
             with (
-                patch("transcriber_app.pipeline.require_local_model"),
                 patch(
                     "transcriber_app.pipeline.iter_audio_chunks",
                     return_value=iter([AudioChunk(temp_dir / "chunk.wav", 0, 1)]),
@@ -255,11 +294,11 @@ class PipelineTranscriptionTests(TestCase):
     def test_unknown_runtime_error_is_cleanly_mapped(self) -> None:
         with WorkspaceTempDir() as temp_dir:
             media_path = media_file(temp_dir)
-            require_patch, chunks_patch, load_patch = patched_dependencies(
+            chunks_patch, load_patch = patched_dependencies(
                 [AudioChunk(temp_dir / "chunk.wav", 0, 1)],
                 loaded_model(FakeModel(error=RuntimeError("decoder kaputt"))),
             )
-            with require_patch, chunks_patch, load_patch:
+            with chunks_patch, load_patch:
                 with self.assertRaises(TranscriberUserError) as raised:
                     transcribe_media(
                         media_path,
@@ -281,10 +320,10 @@ class PipelineTranscriptionTests(TestCase):
                 return FakeModel.transcribe(model, *args, **kwargs)
 
             model.transcribe = cancel_during_transcription
-            require_patch, chunks_patch, load_patch = patched_dependencies(
+            chunks_patch, load_patch = patched_dependencies(
                 [AudioChunk(temp_dir / "chunk.wav", 0, 1)], loaded_model(model)
             )
-            with require_patch, chunks_patch, load_patch:
+            with chunks_patch, load_patch:
                 with self.assertRaises(TranscriberUserError) as raised:
                     transcribe_media(
                         media_path,
@@ -298,10 +337,10 @@ class PipelineTranscriptionTests(TestCase):
     def test_commit_failure_removes_partial_and_reserved_target(self) -> None:
         with WorkspaceTempDir() as temp_dir:
             media_path = media_file(temp_dir)
-            require_patch, chunks_patch, load_patch = patched_dependencies(
+            chunks_patch, load_patch = patched_dependencies(
                 [AudioChunk(temp_dir / "chunk.wav", 0, 1)], loaded_model(FakeModel())
             )
-            with require_patch, chunks_patch, load_patch, patch(
+            with chunks_patch, load_patch, patch(
                 "transcriber_app.pipeline.os.replace", side_effect=PermissionError("gesperrt")
             ):
                 with self.assertRaises(TranscriberUserError):
@@ -328,7 +367,6 @@ class PipelineTranscriptionTests(TestCase):
                 yield AudioChunk(second, 1, 1)
 
             with (
-                patch("transcriber_app.pipeline.require_local_model"),
                 patch("transcriber_app.pipeline.iter_audio_chunks", side_effect=chunks),
                 patch(
                     "transcriber_app.pipeline.load_asr_model",

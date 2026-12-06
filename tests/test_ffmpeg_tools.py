@@ -3,6 +3,7 @@ from __future__ import annotations
 import io
 import subprocess
 import threading
+import wave
 from pathlib import Path
 from unittest import TestCase
 from unittest.mock import Mock, patch
@@ -12,6 +13,7 @@ from transcriber_app.ffmpeg_tools import (
     _read_log_tail,
     _run_ffmpeg,
     extract_audio_chunks,
+    get_ffmpeg_exe,
     iter_audio_chunks,
 )
 
@@ -19,6 +21,42 @@ from helpers import WorkspaceTempDir
 
 
 class FfmpegToolsTests(TestCase):
+    def test_decoded_audio_keeps_late_start_and_gap_on_media_timeline(self) -> None:
+        # Two half-second tones at 1.5 s and 3.5 s. The gaps contain no
+        # audio packets, so padding cannot be inherited from the fixture.
+        with WorkspaceTempDir() as root:
+            media = root / "delayed audio.mkv"
+            subprocess.run(
+                [
+                    get_ffmpeg_exe(), "-hide_banner", "-loglevel", "error", "-nostdin",
+                    "-f", "lavfi", "-i", "color=size=16x16:rate=10:duration=5",
+                    "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=16000:duration=1",
+                    "-af", "asetnsamples=n=1600,asetpts='PTS+1.5/TB+gte(N,8000)*1.5/TB'",
+                    "-c:v", "ffv1", "-c:a", "pcm_s16le", str(media),
+                ],
+                capture_output=True, check=True, timeout=30,
+            )
+            for window in (1, 1800):
+                with self.subTest(window=window):
+                    audio = bytearray()
+                    offsets = []
+                    for chunk in iter_audio_chunks(
+                        media, root / str(window), chunk_seconds=window, progress=lambda _: None
+                    ):
+                        offsets.append(chunk.offset_seconds)
+                        self.assertLessEqual(len(offsets), 4, "reading past the end of the audio")
+                        with wave.open(str(chunk.path)) as wav:
+                            self.assertEqual(wav.getframerate(), 16000)
+                            self.assertEqual(wav.getnchannels(), 1)
+                            self.assertEqual(wav.getsampwidth(), 2)
+                            audio.extend(wav.readframes(wav.getnframes()))
+                        chunk.path.unlink()
+                    self.assertEqual(offsets, [0, 1, 2, 3] if window == 1 else [0])
+                    self.assertEqual(len(audio), 4 * 16000 * 2)
+                    for index in range(8):
+                        interval = audio[index * 16000 : (index + 1) * 16000]
+                        self.assertEqual(any(interval), index in (3, 7))
+
     def test_iter_audio_chunks_builds_precise_audio_command(self) -> None:
         captured: list[list[str]] = []
         with WorkspaceTempDir() as temp_dir:
