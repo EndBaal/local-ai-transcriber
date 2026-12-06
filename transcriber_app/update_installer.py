@@ -10,7 +10,7 @@ import sys
 import time
 import uuid
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -167,17 +167,72 @@ def _show_success(version: str) -> None:
         print(message)
 
 
+def _windows_child_handles(parent_pid: int, stack: ExitStack) -> list[int]:
+    """Keep waitable handles to the venv launcher's children across taskkill."""
+    import _winapi
+    from ctypes import wintypes
+
+    class ProcessEntry(ctypes.Structure):
+        _fields_ = [
+            ("size", wintypes.DWORD), ("usage", wintypes.DWORD),
+            ("pid", wintypes.DWORD), ("heap", ctypes.c_size_t),
+            ("module", wintypes.DWORD), ("threads", wintypes.DWORD),
+            ("parent", wintypes.DWORD), ("priority", wintypes.LONG),
+            ("flags", wintypes.DWORD), ("exe", wintypes.WCHAR * 260),
+        ]
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    snapshot_processes = kernel.CreateToolhelp32Snapshot
+    snapshot_processes.argtypes = (wintypes.DWORD, wintypes.DWORD)
+    snapshot_processes.restype = wintypes.HANDLE
+    first, following = kernel.Process32FirstW, kernel.Process32NextW
+    for read_entry in (first, following):
+        read_entry.argtypes = (wintypes.HANDLE, ctypes.POINTER(ProcessEntry))
+        read_entry.restype = wintypes.BOOL
+    snapshot = snapshot_processes(0x00000002, 0)  # TH32CS_SNAPPROCESS
+    if snapshot == wintypes.HANDLE(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    handles = []
+    try:
+        entry = ProcessEntry()
+        entry.size = ctypes.sizeof(entry)
+        present = first(snapshot, ctypes.byref(entry))
+        while present:
+            if entry.parent == parent_pid:
+                try:
+                    handle = _winapi.OpenProcess(_winapi.SYNCHRONIZE, False, entry.pid)
+                except OSError as exc:
+                    if exc.winerror != 87:  # ERROR_INVALID_PARAMETER: process already exited.
+                        raise
+                else:
+                    stack.callback(_winapi.CloseHandle, handle)
+                    handles.append(handle)
+            present = following(snapshot, ctypes.byref(entry))
+        if ctypes.get_last_error() != 18:  # ERROR_NO_MORE_FILES
+            raise ctypes.WinError(ctypes.get_last_error())
+    finally:
+        _winapi.CloseHandle(snapshot)
+    return handles
+
+
 def _stop_candidate(process: subprocess.Popen) -> None:
     if process.poll() is not None:
         return
     if os.name == "nt":
-        # pythonw.exe in a Windows venv can own a child running the actual GUI.
-        result = subprocess.run(
-            ["taskkill.exe", "/PID", str(process.pid), "/T", "/F"],
-            capture_output=True, timeout=15, creationflags=subprocess.CREATE_NO_WINDOW,
-        )
-        if result.returncode and process.poll() is None:
-            raise ActivationError("Der neue Anwendungsprozess konnte nicht beendet werden.")
+        import _winapi
+
+        with ExitStack() as stack:
+            children = _windows_child_handles(process.pid, stack)
+            result = subprocess.run(
+                ["taskkill.exe", "/PID", str(process.pid), "/T", "/F"],
+                capture_output=True, timeout=15, creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            if result.returncode and process.poll() is None:
+                raise ActivationError("Der neue Anwendungsprozess konnte nicht beendet werden.")
+            # taskkill can return before the actual GUI has released its files.
+            for child in children:
+                if _winapi.WaitForSingleObject(child, 10000) != _winapi.WAIT_OBJECT_0:
+                    raise ActivationError("Der neue GUI-Prozess wurde nicht rechtzeitig beendet.")
     else:
         process.terminate()
     process.wait(timeout=10)
