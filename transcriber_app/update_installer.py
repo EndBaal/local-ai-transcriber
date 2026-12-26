@@ -10,7 +10,7 @@ import sys
 import time
 import uuid
 from collections.abc import Iterator
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -37,11 +37,20 @@ class ActivationError(RuntimeError):
     pass
 
 
-def _atomic_text(path: Path, text: str) -> None:
+def _atomic_bytes(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(path.name + f".{uuid.uuid4().hex}.tmp")
-    temporary.write_text(text, encoding="utf-8", newline="\n")
-    os.replace(temporary, path)
+    try:
+        temporary.write_bytes(data)
+        os.replace(temporary, path)
+    except OSError:
+        with suppress(OSError):
+            temporary.unlink(missing_ok=True)
+        raise
+
+
+def _atomic_text(path: Path, text: str) -> None:
+    _atomic_bytes(path, text.encode("utf-8"))
 
 
 def _atomic_json(path: Path, data: object) -> None:
@@ -105,20 +114,22 @@ def _validate_candidate(candidate: Path, version: str, sequence: int, artifact_s
         raise ActivationError("Die vorbereitete Python-Umgebung ist unvollstaendig.")
 
 
-def _restore_previous(previous: str | None, previous_state: bytes | None) -> None:
-    if previous:
-        _atomic_text(CURRENT_VERSION_FILE, previous + "\n")
+def _snapshot(path: Path) -> bytes | None:
+    try:
+        return path.read_bytes()
+    except FileNotFoundError:
+        return None
+
+
+def _restore_file(path: Path, original: bytes | None) -> None:
+    if _snapshot(path) == original:
+        return
+    if original is None:
+        path.unlink(missing_ok=True)
     else:
-        CURRENT_VERSION_FILE.unlink(missing_ok=True)
-    if previous_state is not None:
-        temporary_state = UPDATE_STATE_FILE.with_name(
-            UPDATE_STATE_FILE.name + f".{uuid.uuid4().hex}.tmp"
-        )
-        temporary_state.parent.mkdir(parents=True, exist_ok=True)
-        temporary_state.write_bytes(previous_state)
-        os.replace(temporary_state, UPDATE_STATE_FILE)
-    else:
-        UPDATE_STATE_FILE.unlink(missing_ok=True)
+        _atomic_bytes(path, original)
+    if _snapshot(path) != original:
+        raise OSError(f"{path.name} weicht nach der Wiederherstellung vom Ausgangszustand ab.")
 
 
 def _start_candidate(candidate: Path, activation_id: uuid.UUID) -> subprocess.Popen:
@@ -277,14 +288,9 @@ def activate(
 
 
 def _activate_locked(candidate: Path, version: str, sequence: int, artifact_sha256: str) -> None:
-    try:
-        previous = CURRENT_VERSION_FILE.read_text(encoding="utf-8").strip()
-    except FileNotFoundError:
-        previous = None
-    try:
-        previous_state = UPDATE_STATE_FILE.read_bytes()
-    except FileNotFoundError:
-        previous_state = None
+    previous_pointer = _snapshot(CURRENT_VERSION_FILE)
+    previous = previous_pointer.decode("utf-8").strip() if previous_pointer else None
+    previous_state = _snapshot(UPDATE_STATE_FILE)
 
     # Both reads happen under the same lock as preparation and activation.
     installed_sequence = _read_installed_sequence(UPDATE_STATE_FILE)
@@ -309,21 +315,30 @@ def _activate_locked(candidate: Path, version: str, sequence: int, artifact_sha2
             },
         )
     except Exception as exc:
-        stop_error = None
+        recovery_errors = []
         if process is not None:
             try:
                 _stop_candidate(process)
             except (OSError, subprocess.SubprocessError, ActivationError) as error:
-                stop_error = error
-        _restore_previous(previous, previous_state)
-        if stop_error is not None:
-            message = ActivationError(f"{exc} Die neue Anwendung bitte vor dem Neustart schliessen: {stop_error}")
-            _report_activation_failure(version, message, restart=False)
-            raise message from stop_error
-        _report_activation_failure(version, exc)
-        raise ActivationError(str(exc)) from exc
+                recovery_errors.append(f"Beenden der neuen Anwendung fehlgeschlagen: {error}")
+        for path, original in ((CURRENT_VERSION_FILE, previous_pointer), (UPDATE_STATE_FILE, previous_state)):
+            try:
+                _restore_file(path, original)
+            except OSError as error:
+                recovery_errors.append(f"Wiederherstellung von {path.name} fehlgeschlagen: {error}")
+        message = str(exc)
+        if recovery_errors:
+            message += " " + " ".join(recovery_errors) + " Automatischer Neustart gesperrt."
+        failure = ActivationError(message)
+        # Never route a reporting failure back through the pre-activation restart handler.
+        try:
+            _report_activation_failure(version, failure, restart=not recovery_errors)
+        except OSError as error:
+            raise ActivationError(f"{message} Fehlerbericht oder Neustart fehlgeschlagen: {error}") from error
+        raise failure from exc
     finally:
-        health_file.unlink(missing_ok=True)
+        with suppress(OSError):
+            health_file.unlink(missing_ok=True)
     _prune_old_versions(version, previous)
 
 
