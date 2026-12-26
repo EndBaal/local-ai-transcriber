@@ -5,6 +5,7 @@ import os
 import sysconfig
 import uuid
 import venv
+from contextlib import ExitStack
 from pathlib import Path
 from unittest import TestCase, skipUnless
 from unittest.mock import Mock, patch
@@ -194,6 +195,76 @@ class UpdateInstallerTests(TestCase):
             self.assertEqual(current.read_text().strip(), "0.3.0")
             self.assertEqual(state.read_bytes(), old)
             self.assertEqual(json.loads(result.read_text())["status"], "error")
+
+    @skipUnless(os.name == "nt", "Windows blocks replacement of open files")
+    def test_persistent_windows_locks_during_activation(self) -> None:
+        for locked in ("current-version.txt", "update-state.json"):
+            with self.subTest(locked=locked), WorkspaceTempDir("locked rollback") as root, ExitStack() as stack:
+                current = root / "current-version.txt"
+                state = root / "update-state.json"
+                result = root / "result.json"
+                current.write_bytes(b"0.3.1\n")
+                old = b'{"version":"0.3.1","release_sequence":1}'
+                state.write_bytes(old)
+                pointer_locked = locked == current.name
+
+                def check_health(*args):
+                    self.assertEqual(current.read_text().strip(), "0.4.0")
+                    stack.enter_context((root / locked).open("rb"))
+                    return not pointer_locked
+
+                with (
+                    patch.multiple(update_installer, APP_DATA_DIR=root, CURRENT_VERSION_FILE=current,
+                                   UPDATE_STATE_FILE=state, UPDATE_RESULT_FILE=result),
+                    patch.object(updater, "UPDATE_HEALTH_FILE", root / "health.json"),
+                    patch.object(update_installer, "_validate_candidate"),
+                    patch.object(update_installer, "_wait_for_process"),
+                    patch.object(update_installer, "_start_candidate"),
+                    patch.object(update_installer, "_wait_for_health", side_effect=check_health),
+                    patch.object(update_installer, "_stop_candidate") as stop,
+                    patch.object(update_installer, "_restart_application") as restart,
+                    patch.object(update_installer, "_show_success") as success,
+                ):
+                    with self.assertRaises(update_installer.ActivationError) as failure:
+                        update_installer.activate(root / "0.4.0", "0.4.0", 2, "a" * 64, 123)
+                stop.assert_called_once()
+                success.assert_not_called()
+                self.assertEqual(state.read_bytes(), old)
+                report = json.loads(result.read_text(encoding="utf-8"))
+                self.assertEqual(report["status"], "error")
+                self.assertIn(str(failure.exception), report["message"])
+                if pointer_locked:
+                    restart.assert_not_called()
+                    self.assertEqual(current.read_text().strip(), "0.4.0")
+                    self.assertIn("Starttest", report["message"])
+                    self.assertIn("Wiederherstellung", report["message"])
+                else:
+                    restart.assert_called_once()
+                    self.assertEqual(current.read_text().strip(), "0.3.1")
+                self.assertEqual(list(root.glob("*.tmp")), [])
+
+    def test_failed_rollback_and_unwritable_report_never_restart(self) -> None:
+        with WorkspaceTempDir("report failure") as root:
+            current = root / "current-version.txt"
+            state = root / "update-state.json"
+            current.write_bytes(b"0.3.1\n")
+            with (
+                patch.multiple(update_installer, APP_DATA_DIR=root, CURRENT_VERSION_FILE=current,
+                               UPDATE_STATE_FILE=state, UPDATE_RESULT_FILE=root / "result.json"),
+                patch.object(updater, "UPDATE_HEALTH_FILE", root / "health.json"),
+                patch.object(update_installer, "_validate_candidate"),
+                patch.object(update_installer, "_wait_for_process"),
+                patch.object(update_installer, "_start_candidate"),
+                patch.object(update_installer, "_wait_for_health", return_value=False),
+                patch.object(update_installer, "_stop_candidate"),
+                patch.object(update_installer, "_restore_file", side_effect=[PermissionError("locked"), None]),
+                patch.object(update_installer, "_atomic_json", side_effect=[OSError("disk full"), None]) as write,
+                patch.object(update_installer, "_restart_application") as restart,
+            ):
+                with self.assertRaisesRegex(update_installer.ActivationError, "Starttest.*locked.*disk full"):
+                    update_installer.activate(root / "0.4.0", "0.4.0", 2, "a" * 64, 123)
+                write.assert_called_once()
+                restart.assert_not_called()
 
     def test_cleanup_keeps_newer_preparations_and_unrelated_paths(self) -> None:
         with WorkspaceTempDir("prune versions") as root:
